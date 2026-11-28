@@ -1,4 +1,5 @@
-"""Shared test helpers: a fake network, canned SyncFreedom responses, and a TestCase that isolates each test."""
+"""Shared test helpers: a fake network, a fake SyncFreedom proxy that follows the contract, and a TestCase that
+isolates each test."""
 
 import json
 import os
@@ -11,17 +12,20 @@ from urllib.parse import urlsplit
 
 import requests
 
-SF = "https://syncfreedom.com"
-QBO = "https://quickbooks.api.intuit.com"
-SANDBOX = "https://sandbox-quickbooks.api.intuit.com"
-REALM = "4620816365170156840"
+REAL_SESSION_REQUEST = requests.Session.request  # for tests that go through requests' own preparation
 
-LEGACY_ONE = SF + "/api/qbo_connection"
-LEGACY_LIST = SF + "/api/qbo_connections"
-V1_LIST = SF + "/api/v1/qbo/companies/"
-TOKEN = SF + "/api/v1/qbo/companies/{0}/token/".format(REALM)
+SF = "https://syncfreedom.com"
+REALM = "4620816365170156840"
+OTHER_REALM = "9130354123456789012"
+KEY = "sf_live_abc"
+
+COMPANIES = SF + "/api/v1/qbo/companies/"
+PROXY = SF + "/qbo/v3/company/" + REALM + "/"
 
 CUSTOMERS = {"QueryResponse": {"Customer": [{"Id": "1", "DisplayName": "Ada"}]}}
+CUSTOMER = {"Customer": {"Id": "1", "DisplayName": "Ada", "SyncToken": "0"}}
+FAULT = {"Fault": {"Error": [{"Message": "Duplicate Name Exists Error", "Detail": "The name supplied already exists.",
+                              "code": "6240"}], "type": "ValidationFault"}}
 PASSWORD_INI = "[SYNCFREEDOM_CREDENTIALS]\nusername = bookkeeper@example.com\npassword = 100%secret\n"
 API_KEY_INI = "[SYNCFREEDOM_CREDENTIALS]\napi_key = sf_live_file\n"
 SECRET = "sf_live_SYNTHETIC_SECRET_123"
@@ -31,47 +35,46 @@ ENVIRONMENT = ("SYNCFREEDOM_API_KEY", "SYNCFREEDOM_USERNAME", "SYNCFREEDOM_PASSW
                "SYNCFREEDOM_URL")
 
 
-def query_url(base=QBO):
-    return "{0}/v3/company/{1}/query".format(base, REALM)
+def proxy(rest, realm=REALM, base=SF):
+    """A proxy URL: <base>/qbo/v3/company/<realm>/<rest>."""
+    return "{0}/qbo/v3/company/{1}/{2}".format(base, realm, rest)
 
 
-def response(status=200, body=None, headers=None, text=None):
+def response(status=200, body=None, headers=None, text=None, content=None):
     r = requests.Response()
     r.status_code = status
     r.reason = {200: "OK", 401: "Unauthorized"}.get(status, "")
-    r._content = (json.dumps(body) if body is not None else (text or "")).encode("utf-8")
-    r.encoding = "utf-8"
+    if content is not None:
+        r._content = content
+    else:
+        r._content = (json.dumps(body) if body is not None else (text or "")).encode("utf-8")
+        r.encoding = "utf-8"
     r.headers.update(headers or {})
     return r
 
 
-def legacy_result(realm_id=REALM, name="Acme Hardware", token="access-1", seconds=3600):
-    return {
-        "qbo_company_name": name,
-        "last_refreshed_dt": "2026-11-28T15:00:00Z",
-        "access_token": token,
-        "access_token_expires_in_seconds": seconds,
-        "refresh_token": "managed-by-syncfreedom",
-        "x_refresh_token_expires_in_seconds": 8640000,
-        "realm_id": realm_id,
-    }
+def refusal(status, error, message="Refused.", retry_after=None, **fields):
+    """One of SyncFreedom's own refusals: {"error", "message"} plus the X-SyncFreedom-Error header."""
+    headers = {"X-SyncFreedom-Error": "1", "Content-Type": "application/json"}
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return response(status, dict({"error": error, "message": message}, **fields), headers=headers)
 
 
-def legacy_page(*results, next_url=None):
-    return {"count": len(results), "next": next_url, "previous": None, "results": list(results)}
+def company(realm_id=REALM, name="Acme Hardware", status="connected", sandbox=False, reads=312, left=88, paid=0):
+    return {"realm_id": realm_id, "name": name, "status": status, "sandbox": sandbox, "reads_this_month": reads,
+            "included_left": left, "paid_reads_this_month": paid}
 
 
-def v1_token(realm_id=REALM, token="access-1", expires_at="2099-01-01T00:00:00Z",
-             base_url=QBO, minorversion=75, name="Acme Hardware"):
-    return {"realm_id": realm_id, "name": name, "access_token": token, "expires_at": expires_at,
-            "base_url": base_url, "minorversion": minorversion}
+def company_list(*companies, credit_balance="23.49"):
+    return response(body={"credit_balance": credit_balance, "companies": list(companies)})
 
 
 class FakeNet:
     """Stands in for every HTTP request. Routes are keyed by host and path (plus the query when the URL has one).
 
     A route's responses are used in order; the last one repeats, and an exception in the list is raised. An unrouted
-    request fails the test, so nothing reaches Intuit's discovery document or any other host by accident.
+    request fails the test, so nothing reaches Intuit or any other host by accident.
     """
 
     def __init__(self):
@@ -96,9 +99,13 @@ class FakeNet:
         key = self._key(url)
         return [call for call in self.calls if self._key(call.url) == key]
 
-    def request(self, method, url, params=None, headers=None, data=None, timeout=None, **kwargs):
-        self.calls.append(SimpleNamespace(method=method, url=url, params=params, headers=dict(headers or {}),
-                                          data=data, timeout=timeout))
+    def request(self, method, url, params=None, headers=None, data=None, timeout=None, allow_redirects=True,
+                auth=None, **kwargs):
+        headers = dict(headers or {})
+        if auth is not None:  # what requests does with a request's own auth handler
+            auth(SimpleNamespace(headers=headers))
+        self.calls.append(SimpleNamespace(method=method, url=url, params=params, headers=headers,
+                                          data=data, timeout=timeout, allow_redirects=allow_redirects))
         key = self._key(url)
         if key not in self.routes:
             raise AssertionError("Unexpected request: {0} {1}".format(method, url))
@@ -113,12 +120,10 @@ class SyncFreedomTestCase(unittest.TestCase):
     """Each test gets a fake network, no real sleeping, and an empty working folder, home folder and environment, so
     nothing on the machine running the tests is picked up as a sign-in.
 
-    self.net      the FakeNet every requests.Session (SyncFreedom and QuickBooks alike) goes through
+    self.net      the FakeNet every requests.Session goes through
     self.work     the working folder (where config.ini is looked for)
     self.home     the home folder (where .syncfreedom.ini is looked for)
     """
-
-    credentials = {"username": "bookkeeper@example.com", "password": "pässword"}
 
     def setUp(self):
         super().setUp()
@@ -154,5 +159,10 @@ class SyncFreedomTestCase(unittest.TestCase):
         path.write_text(text, encoding=encoding)
         return path
 
-    def authorization(self):
-        return self.net.calls[0].headers["Authorization"]
+    def qb(self, **kwargs):
+        """A client for REALM signed in with KEY; nothing is sent until the first request."""
+        from syncfreedom import SyncFreedomQuickBooks
+
+        kwargs.setdefault("company_id", REALM)
+        kwargs.setdefault("api_key", KEY)
+        return SyncFreedomQuickBooks(**kwargs)

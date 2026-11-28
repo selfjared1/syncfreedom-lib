@@ -5,25 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "syncfreedom"
 dynamic = ["version"]
-description = "Use python-quickbooks with QuickBooks Online companies connected on SyncFreedom.com, without an OAuth flow of your own"
+description = "Use python-quickbooks with QuickBooks Online companies connected on SyncFreedom.com, with no OAuth flow or tokens of your own"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Jared Self", email = "jared@quickbooksgg.com" }]
 requires-python = ">=3.9"
-keywords = ["quickbooks", "quickbooks online", "qbo", "oauth", "accounting"]
+keywords = ["quickbooks", "quickbooks online", "qbo", "accounting"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
     "Intended Audience :: Developers",
-    "Intended Audience :: Financial and Insurance Industry",
     "Topic :: Office/Business :: Financial :: Accounting",
 ]
 dependencies = [
     "python-quickbooks>=0.9.12",
-    "intuit-oauth>=1.2.4",
     "requests>=2.26",
-    "requests-oauthlib>=1.3",
 ]
 
 [project.urls]

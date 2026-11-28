@@ -1,42 +1,55 @@
 """Use python-quickbooks with QuickBooks Online companies connected on SyncFreedom.com."""
 
-__version__ = "1.1.0"
+__version__ = "2.0.0"
 
 from .client import (  # noqa: E402  (client reads __version__ above)
-    Environments,
     SyncFreedomAPI,
-    SyncFreedomAuthClient,
     SyncFreedomQBOConnection,
     SyncFreedomQBOConnections,
     SyncFreedomQuickBooks,
+    _REMOVED_NAMES,
 )
 from .exceptions import (  # noqa: E402
     AmbiguousCompanyError,
     AuthenticationError,
+    BudgetReachedError,
     CompanyNotFoundError,
+    InsufficientCreditsError,
     IntuitUnavailableError,
     NeedsReauthorizationError,
     PermissionDeniedError,
     RateLimitedError,
+    RegulatedIndustryError,
+    RequestTooLargeError,
     SubscriptionInactiveError,
     SyncFreedomError,
 )
 
+
+def __getattr__(name):
+    """`from syncfreedom import SyncFreedomAuthClient` and the like say what replaced them in 2.0."""
+    if name in _REMOVED_NAMES:
+        raise ImportError(_REMOVED_NAMES[name])
+    raise AttributeError("module {0!r} has no attribute {1!r}".format(__name__, name))
+
+
 __all__ = [
     "__version__",
-    "Environments",
     "SyncFreedomAPI",
-    "SyncFreedomAuthClient",
     "SyncFreedomQBOConnection",
     "SyncFreedomQBOConnections",
     "SyncFreedomQuickBooks",
     "AmbiguousCompanyError",
     "AuthenticationError",
+    "BudgetReachedError",
     "CompanyNotFoundError",
+    "InsufficientCreditsError",
     "IntuitUnavailableError",
     "NeedsReauthorizationError",
     "PermissionDeniedError",
     "RateLimitedError",
+    "RegulatedIndustryError",
+    "RequestTooLargeError",
     "SubscriptionInactiveError",
     "SyncFreedomError",
 ]
