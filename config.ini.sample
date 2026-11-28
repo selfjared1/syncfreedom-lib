@@ -1,0 +1,13 @@
+# Save as config.ini in the folder you run your scripts from, or as .syncfreedom.ini in your home folder.
+# The syncfreedom package finds it on its own. git ignores config.ini in this repository.
+
+[SYNCFREEDOM_CREDENTIALS]
+# An API key from the SyncFreedom dashboard (API keys, with "Allow writes" checked). Recommended.
+api_key = sf_live_XXXXXXXX
+
+# Or your syncfreedom.com email and password, with api_key removed or left blank.
+# username = you@example.com
+# password = your_syncfreedom_password
+
+# Only for a SyncFreedom server other than syncfreedom.com, such as one running locally.
+# base_url = http://127.0.0.1:8000

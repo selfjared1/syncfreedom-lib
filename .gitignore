@@ -131,6 +131,7 @@ dmypy.json
 #pypi files
 .pypirc
 /src/syncfreedom/config.ini
+config.ini
 
 # User-specific stuff
 .idea/**/workspace.xml
