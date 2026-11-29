@@ -12,7 +12,11 @@ unchanged and raise its exceptions, as they always have.
 
 
 class SyncFreedomError(Exception):
-    """Base class for every error this package raises."""
+    """Base class for every error this package raises.
+
+    Raised as itself for 500 `server_error`, an error of SyncFreedom's own. It is never retried: a write may have been
+    saved, so check before sending it again, or resend it with the same python-quickbooks `request_id`.
+    """
 
     def __init__(self, detail="", status_code=None, retry_after=None, error=None):
         super().__init__(detail)
@@ -25,6 +29,12 @@ class SyncFreedomError(Exception):
         if self.status_code is None:
             return self.detail
         return "{0} (HTTP {1})".format(self.detail, self.status_code)
+
+
+class BadRequestError(SyncFreedomError):
+    """400 `bad_request`, 405 `method_not_allowed` or 415 `unsupported_media_type`: SyncFreedom could not accept the
+    request as sent (a body it can't read safely, a method other than GET and POST, or an unsupported content type).
+    It is a bug in the request, so it is never retried."""
 
 
 class AuthenticationError(SyncFreedomError):
@@ -48,12 +58,13 @@ class BudgetReachedError(SyncFreedomError):
 class PermissionDeniedError(SyncFreedomError):
     """403 `insufficient_scope`: the API key lacks the permission this request needs.
 
-    `missing_permission` is "read", "create", "update" or "delete" when SyncFreedom said which.
+    `missing_permissions` lists what is missing, as SyncFreedom names it, e.g. ["qbo:create"]. Create a key with those
+    permissions under API keys in the SyncFreedom dashboard.
     """
 
-    def __init__(self, detail="", status_code=None, retry_after=None, error=None, missing_permission=None):
+    def __init__(self, detail="", status_code=None, retry_after=None, error=None, missing_permissions=None):
         super().__init__(detail, status_code, retry_after, error)
-        self.missing_permission = missing_permission
+        self.missing_permissions = list(missing_permissions or [])
 
 
 class RegulatedIndustryError(SyncFreedomError):
@@ -77,12 +88,21 @@ class NeedsReauthorizationError(SyncFreedomError):
 
 
 class RequestTooLargeError(SyncFreedomError):
-    """413 `too_large`: the request body is over SyncFreedom's limit (100 MB)."""
+    """413 `too_large`: the request body is over SyncFreedom's limit: 10 MB, or 100 MB for an attachment upload."""
 
 
 class RateLimitedError(SyncFreedomError):
-    """429 from SyncFreedom itself. Wait `retry_after` seconds. (A 429 from Intuit reaches python-quickbooks.)"""
+    """Kept so 1.x code that catches it still imports. SyncFreedom never answers 429 itself, so nothing in 2.0 raises it:
+    every 429 is Intuit's and reaches python-quickbooks."""
 
 
 class IntuitUnavailableError(SyncFreedomError):
-    """503 `intuit_unavailable`: Intuit did not answer, even after retries. Try again after `retry_after` seconds."""
+    """502, 503 or 504 `intuit_unavailable`: Intuit did not answer in time, answered with a redirect, or SyncFreedom's
+    proxy stopped answering mid-call. Reads are retried first; writes never are. A write may have been saved, so retry it
+    with the same python-quickbooks `request_id`. Try again after `retry_after` seconds."""
+
+
+class ServerBusyError(SyncFreedomError):
+    """503 `busy`: SyncFreedom is already handling as many large uploads (over 10 MB) as it allows. Nothing reached
+    QuickBooks. Reads and uploads are retried; this is raised when the retries run out. Try again after `retry_after`
+    seconds."""

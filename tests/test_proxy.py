@@ -15,6 +15,7 @@ from quickbooks.objects.invoice import Invoice
 import syncfreedom.client as client_module
 from syncfreedom import (
     AuthenticationError,
+    BadRequestError,
     BudgetReachedError,
     CompanyNotFoundError,
     InsufficientCreditsError,
@@ -24,6 +25,7 @@ from syncfreedom import (
     RateLimitedError,
     RegulatedIndustryError,
     RequestTooLargeError,
+    ServerBusyError,
     SubscriptionInactiveError,
     SyncFreedomError,
     SyncFreedomQBOConnections,
@@ -36,6 +38,8 @@ from .support import CUSTOMER, CUSTOMERS, FAULT, KEY, REAL_SESSION_REQUEST, REAL
 QUERY = proxy("query")
 CUSTOMER_URL = proxy("customer")
 NEW_CUSTOMER = json.dumps({"DisplayName": "Ada"})
+NGINX_MESSAGE = ("SyncFreedom's proxy did not answer in time. A write may have been saved; retry it with the same "
+                 "requestid.")
 
 
 class RoutingTests(SyncFreedomTestCase):
@@ -53,6 +57,7 @@ class RoutingTests(SyncFreedomTestCase):
         self.assertEqual(call.headers["Content-Type"], "application/text")
         self.assertIn("SELECT * FROM Customer", call.data)
         self.assertEqual(call.timeout, (client_module.CONNECT_TIMEOUT, client_module.PROXY_TIMEOUT))
+        self.assertGreaterEqual(client_module.PROXY_TIMEOUT, 190, "SyncFreedom allows a proxied call 180 s")
         self.assertFalse(call.allow_redirects)
         self.assertEqual(qb.api_url, "https://syncfreedom.com/qbo/v3")
 
@@ -144,7 +149,7 @@ class RealRequestPreparationTests(SyncFreedomTestCase):
 
         def send(adapter, request, **kwargs):
             self.sent.append((request, kwargs))
-            return response(body=CUSTOMERS if request.url.endswith("/query") else {"credit_balance": "0",
+            return response(body=CUSTOMERS if request.url.endswith("/query") else {"credit_balance_mills": 0,
                                                                                    "companies": []})
 
         self.patch(mock.patch.object(requests.adapters.HTTPAdapter, "send", send))
@@ -179,6 +184,7 @@ class RealRequestPreparationTests(SyncFreedomTestCase):
 class RefusalTests(SyncFreedomTestCase):
     def test_every_refusal_maps_to_its_exception(self):
         cases = [
+            (400, "bad_request", BadRequestError),
             (401, "unauthorized", AuthenticationError),
             (402, "subscription_inactive", SubscriptionInactiveError),
             (402, "insufficient_credits", InsufficientCreditsError),
@@ -186,13 +192,18 @@ class RefusalTests(SyncFreedomTestCase):
             (403, "insufficient_scope", PermissionDeniedError),
             (403, "regulated_industry", RegulatedIndustryError),
             (404, "not_found", CompanyNotFoundError),
+            (405, "method_not_allowed", BadRequestError),
             (409, "needs_reauth", NeedsReauthorizationError),
             (413, "too_large", RequestTooLargeError),
+            (415, "unsupported_media_type", BadRequestError),
             (429, "rate_limited", RateLimitedError),
+            (502, "intuit_unavailable", IntuitUnavailableError),
             (503, "intuit_unavailable", IntuitUnavailableError),
+            (503, "busy", ServerBusyError),
+            (504, "intuit_unavailable", IntuitUnavailableError),
         ]
         for status, code, exception in cases:
-            with self.subTest(code=code):
+            with self.subTest(status=status, code=code):
                 self.net.reset()
                 self.net.add(CUSTOMER_URL, refusal(status, code, "Refused: " + code, retry_after=7))
                 with self.assertRaises(exception) as caught:
@@ -204,6 +215,49 @@ class RefusalTests(SyncFreedomTestCase):
                 self.assertEqual(caught.exception.retry_after, 7)
                 self.assertEqual(len(self.net.calls), 1, "a write is never retried")
 
+    def test_nginx_502_and_504_are_syncfreedom_refusals(self):
+        # nginx's own pages when the proxy stops answering mid-call (502) or gives no answer within 180 s (504).
+        for status in (502, 504):
+            with self.subTest(status=status):
+                self.net.reset()
+                self.net.add(CUSTOMER_URL, refusal(status, "intuit_unavailable", NGINX_MESSAGE, retry_after=60))
+                with self.assertRaises(IntuitUnavailableError) as caught:
+                    self.qb().create_object("Customer", NEW_CUSTOMER)
+                self.assertEqual((caught.exception.status_code, caught.exception.retry_after), (status, 60))
+                self.assertEqual(caught.exception.detail, NGINX_MESSAGE)
+                self.assertEqual((len(self.net.calls), self.net.sleeps), (1, []), "a write is never retried")
+
+    def test_intuits_own_502_and_504_reach_python_quickbooks(self):
+        for status in (502, 504):
+            with self.subTest(status=status):
+                self.net.reset()
+                self.net.add(CUSTOMER_URL, response(status, text="<html>Gateway</html>"))
+                with self.assertRaises(qb_exceptions.QuickbooksException) as caught:
+                    self.qb().create_object("Customer", NEW_CUSTOMER)
+                self.assertNotIsInstance(caught.exception, SyncFreedomError)
+                self.assertEqual(len(self.net.calls), 1)
+
+    def test_server_error_is_a_plain_syncfreedom_error_never_retried(self):
+        message = "SyncFreedom hit an error. A write may have been saved: check before sending it again."
+        for name, url, call in (("write", CUSTOMER_URL, lambda: self.qb().create_object("Customer", NEW_CUSTOMER)),
+                                ("read", QUERY, lambda: Customer.all(qb=self.qb()))):
+            with self.subTest(request=name):
+                self.net.reset()
+                self.net.add(url, refusal(500, "server_error", message), response(body=CUSTOMERS))
+                with self.assertRaises(SyncFreedomError) as caught:
+                    call()
+                self.assertIs(type(caught.exception), SyncFreedomError)
+                self.assertEqual((caught.exception.status_code, caught.exception.error), (500, "server_error"))
+                self.assertEqual((caught.exception.detail, caught.exception.retry_after), (message, None))
+                self.assertEqual((len(self.net.calls), self.net.sleeps), (1, []))
+
+    def test_intuits_own_500_reaches_python_quickbooks(self):
+        self.net.add(QUERY, response(500, text="Internal Server Error"), response(body=CUSTOMERS))
+        with self.assertRaises(qb_exceptions.QuickbooksException) as caught:
+            Customer.all(qb=self.qb())
+        self.assertNotIsInstance(caught.exception, SyncFreedomError)
+        self.assertEqual(len(self.net.calls), 1)
+
     def test_unknown_code_falls_back_to_the_status(self):
         self.net.add(QUERY, refusal(402, "some_future_reason", "Pay up."))
         with self.assertRaises(SubscriptionInactiveError):
@@ -212,21 +266,47 @@ class RefusalTests(SyncFreedomTestCase):
         with self.assertRaises(SyncFreedomError):
             self.qb().create_object("Customer", NEW_CUSTOMER)
 
-    def test_missing_permission(self):
+    def test_missing_permissions_come_from_the_body_not_the_message(self):
+        message = "This API key lacks the qbo:delete permission this request needs."
         cases = [
-            (dict(permission="create"), "This API key can't create records.", "create"),
-            ({}, "This API key needs the delete permission.", "delete"),
-            ({}, "Missing scope qbo:update.", "update"),
-            ({}, 'Needs permission "create".', "create"),
-            ({}, "Not allowed.", None),
+            (dict(missing_permissions=["qbo:create"]), ["qbo:create"]),
+            (dict(missing_permissions=["qbo:create", "qbo:update"]), ["qbo:create", "qbo:update"]),
+            ({}, []),  # the message names qbo:delete, but only the field counts
+            (dict(missing_permissions="qbo:create"), []),
+            (dict(missing_permissions=["qbo:create", 7, None]), ["qbo:create"]),
         ]
-        for fields, message, expected in cases:
-            with self.subTest(message=message):
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
                 self.net.reset()
                 self.net.add(CUSTOMER_URL, refusal(403, "insufficient_scope", message, **fields))
                 with self.assertRaises(PermissionDeniedError) as caught:
                     self.qb().create_object("Customer", NEW_CUSTOMER)
-                self.assertEqual(caught.exception.missing_permission, expected)
+                self.assertEqual(caught.exception.missing_permissions, expected)
+                self.assertEqual(caught.exception.detail, message)
+
+    def test_regulated_industry_is_not_a_permission_error(self):
+        self.net.add(QUERY, refusal(403, "regulated_industry", "Not available for regulated industries."))
+        with self.assertRaises(RegulatedIndustryError) as caught:
+            Customer.all(qb=self.qb())
+        self.assertNotIsInstance(caught.exception, PermissionDeniedError)
+        self.assertEqual(len(self.net.calls), 1)
+
+    def test_bad_requests_are_never_retried(self):
+        for status, code in ((400, "bad_request"), (405, "method_not_allowed"), (415, "unsupported_media_type")):
+            with self.subTest(code=code):
+                self.net.reset()
+                self.net.add(QUERY, refusal(status, code), response(body=CUSTOMERS))
+                with self.assertRaises(BadRequestError):
+                    Customer.all(qb=self.qb())
+                self.assertEqual((len(self.net.calls), self.net.sleeps), (1, []))
+
+    def test_a_response_without_the_header_is_never_a_refusal(self):
+        # Intuit's own 403 and 402 look nothing like SyncFreedom's, but even one shaped like a refusal is Intuit's
+        # without X-SyncFreedom-Error: 1.
+        self.net.add(CUSTOMER_URL, response(403, {"error": "insufficient_scope", "message": "x"}))
+        with self.assertRaises(qb_exceptions.QuickbooksException) as caught:
+            self.qb().create_object("Customer", NEW_CUSTOMER)
+        self.assertNotIsInstance(caught.exception, SyncFreedomError)
 
     def test_refusals_are_raised_before_python_quickbooks_parses_them(self):
         self.net.add(proxy("invoice/7/pdf"), refusal(402, "insufficient_credits", "No reads left."))
@@ -296,6 +376,20 @@ class RetryTests(SyncFreedomTestCase):
         self.assertEqual(Customer.get(1, qb=self.qb()).DisplayName, "Ada")
         self.assertEqual(self.net.sleeps, [30, 5, 8])
 
+    def test_reads_retry_on_nginx_502_and_504(self):
+        self.net.add(QUERY,
+                     refusal(502, "intuit_unavailable", NGINX_MESSAGE, retry_after=60),
+                     refusal(504, "intuit_unavailable", NGINX_MESSAGE, retry_after=60),
+                     response(body=CUSTOMERS))
+        self.assertEqual(len(Customer.all(qb=self.qb())), 1)
+        self.assertEqual(self.net.sleeps, [60, 60])
+
+        self.net.reset()
+        self.net.add(QUERY, refusal(504, "intuit_unavailable", NGINX_MESSAGE, retry_after=60))
+        with self.assertRaises(IntuitUnavailableError):
+            Customer.all(qb=self.qb(retries=1))
+        self.assertEqual(len(self.net.calls), 2)
+
     def test_reads_give_up_with_the_real_error(self):
         self.net.add(QUERY, refusal(503, "intuit_unavailable", "Intuit is down", retry_after=60))
         with self.assertRaises(IntuitUnavailableError):
@@ -306,6 +400,39 @@ class RetryTests(SyncFreedomTestCase):
         self.net.add(QUERY, requests.ConnectionError("down"))
         with self.assertRaises(requests.ConnectionError):
             Customer.all(qb=self.qb(retries=0))
+
+    def test_reads_retry_when_syncfreedom_is_busy(self):
+        self.net.add(QUERY, refusal(503, "busy", "Too many large uploads.", retry_after=30), response(body=CUSTOMERS))
+        self.assertEqual(len(Customer.all(qb=self.qb())), 1)
+        self.assertEqual(self.net.sleeps, [30])
+
+    def test_uploads_retry_only_when_syncfreedom_is_busy(self):
+        upload = proxy("upload")
+        body = json.dumps({"FileName": "receipt.txt", "ContentType": "text/plain"})
+        done = response(body={"AttachableResponse": [{"Attachable": {"Id": "9"}}]})
+
+        self.net.add(upload, refusal(503, "busy", retry_after=30), refusal(503, "busy", retry_after=30), done)
+        result = self.qb().create_object("Attachable", body, _file_bytes=b"hello")
+        self.assertEqual(result["AttachableResponse"][0]["Attachable"]["Id"], "9")
+        self.assertEqual(self.net.sleeps, [30, 30])
+        self.assertEqual(len({call.data for call in self.net.calls}), 1, "the same body is sent each time")
+
+        self.net.reset()
+        self.net.add(upload, refusal(503, "busy", retry_after=30))
+        with self.assertRaises(ServerBusyError):
+            self.qb(retries=1).create_object("Attachable", body, _file_bytes=b"hello")
+        self.assertEqual(len(self.net.calls), 2)
+
+        # Anything else may have reached QuickBooks, so an upload is not sent twice.
+        for failure, expected in ((refusal(503, "intuit_unavailable", retry_after=1), IntuitUnavailableError),
+                                  (response(502, text="Bad Gateway"), qb_exceptions.QuickbooksException),
+                                  (requests.ConnectionError("reset"), requests.ConnectionError)):
+            with self.subTest(failure=failure):
+                self.net.reset()
+                self.net.add(upload, failure, done)
+                with self.assertRaises(expected):
+                    self.qb().create_object("Attachable", body, _file_bytes=b"hello")
+                self.assertEqual((len(self.net.calls), self.net.sleeps), (1, []))
 
     def test_syncfreedoms_own_429_is_not_retried(self):
         self.net.add(QUERY, refusal(429, "rate_limited", "Slow down.", retry_after=60))
@@ -325,6 +452,11 @@ class RetryTests(SyncFreedomTestCase):
         failures = [
             (response(503, text="Service Unavailable"), qb_exceptions.QuickbooksException),
             (refusal(503, "intuit_unavailable", retry_after=1), IntuitUnavailableError),
+            (refusal(502, "intuit_unavailable"), IntuitUnavailableError),
+            (refusal(502, "intuit_unavailable", NGINX_MESSAGE, retry_after=60), IntuitUnavailableError),
+            (refusal(504, "intuit_unavailable", NGINX_MESSAGE, retry_after=60), IntuitUnavailableError),
+            (refusal(503, "busy", retry_after=1), ServerBusyError),
+            (response(504, text="Gateway Timeout"), qb_exceptions.QuickbooksException),
             (requests.ConnectionError("reset"), requests.ConnectionError),
             (requests.Timeout("slow"), requests.Timeout),
         ]

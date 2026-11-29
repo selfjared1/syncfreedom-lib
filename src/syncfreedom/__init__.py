@@ -12,6 +12,7 @@ from .client import (  # noqa: E402  (client reads __version__ above)
 from .exceptions import (  # noqa: E402
     AmbiguousCompanyError,
     AuthenticationError,
+    BadRequestError,
     BudgetReachedError,
     CompanyNotFoundError,
     InsufficientCreditsError,
@@ -21,6 +22,7 @@ from .exceptions import (  # noqa: E402
     RateLimitedError,
     RegulatedIndustryError,
     RequestTooLargeError,
+    ServerBusyError,
     SubscriptionInactiveError,
     SyncFreedomError,
 )
@@ -41,6 +43,7 @@ __all__ = [
     "SyncFreedomQuickBooks",
     "AmbiguousCompanyError",
     "AuthenticationError",
+    "BadRequestError",
     "BudgetReachedError",
     "CompanyNotFoundError",
     "InsufficientCreditsError",
@@ -50,6 +53,7 @@ __all__ = [
     "RateLimitedError",
     "RegulatedIndustryError",
     "RequestTooLargeError",
+    "ServerBusyError",
     "SubscriptionInactiveError",
     "SyncFreedomError",
 ]

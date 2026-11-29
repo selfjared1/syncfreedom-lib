@@ -2,8 +2,10 @@
 # The syncfreedom package finds it on its own. git ignores config.ini in this repository.
 
 [SYNCFREEDOM_CREDENTIALS]
-# An API key from the SyncFreedom dashboard (API keys). Give it only the permissions your script needs:
-# Read (always on), Create, Update, Delete. Email-and-password sign-in ended in syncfreedom 2.0.
+# An API key from https://syncfreedom.com/app/keys/ (Dashboard > API keys). Give it only the permissions your script needs:
+# Read (always on); Create records; Update records; Delete transactions, deactivate list records.
+# Each company includes 400 reads a month; more reads use prepaid credits. Writes are free.
+# Email-and-password sign-in ended in syncfreedom 2.0.
 api_key = sf_live_XXXXXXXX
 
 # Only for a SyncFreedom server other than syncfreedom.com, such as one running locally.

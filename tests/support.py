@@ -61,13 +61,17 @@ def refusal(status, error, message="Refused.", retry_after=None, **fields):
     return response(status, dict({"error": error, "message": message}, **fields), headers=headers)
 
 
-def company(realm_id=REALM, name="Acme Hardware", status="connected", sandbox=False, reads=312, left=88, paid=0):
+def company(realm_id=REALM, name="Acme Hardware", status="connected", sandbox=False, reads=312, left=88, paid=0,
+            budget_cents=1000):
+    """One entry of the company list, as the contract gives it."""
     return {"realm_id": realm_id, "name": name, "status": status, "sandbox": sandbox, "reads_this_month": reads,
-            "included_left": left, "paid_reads_this_month": paid}
+            "included_left": left, "paid_reads_this_month": paid, "monthly_budget_cents": budget_cents}
 
 
-def company_list(*companies, credit_balance="23.49"):
-    return response(body={"credit_balance": credit_balance, "companies": list(companies)})
+def company_list(*companies, credit_balance="$23.486", credit_balance_mills=23486):
+    """GET /api/v1/qbo/companies/: the balance as a display string and as integer mills, and the companies."""
+    return response(body={"credit_balance": credit_balance, "credit_balance_mills": credit_balance_mills,
+                          "companies": list(companies)})
 
 
 class FakeNet:

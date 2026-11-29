@@ -14,11 +14,10 @@ import codecs
 import datetime as dt
 import math
 import os
-import re
 import time
 from configparser import ConfigParser
 from configparser import Error as ConfigParserError
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from urllib.parse import unquote, urlsplit
 
@@ -30,6 +29,7 @@ from . import __version__
 from .exceptions import (
     AmbiguousCompanyError,
     AuthenticationError,
+    BadRequestError,
     BudgetReachedError,
     CompanyNotFoundError,
     InsufficientCreditsError,
@@ -39,6 +39,7 @@ from .exceptions import (
     RateLimitedError,
     RegulatedIndustryError,
     RequestTooLargeError,
+    ServerBusyError,
     SubscriptionInactiveError,
     SyncFreedomError,
 )
@@ -48,7 +49,7 @@ sync_freedom_url = "https://syncfreedom.com"
 
 CONNECT_TIMEOUT = 10  # seconds to reach SyncFreedom, so a dead network fails fast
 DEFAULT_TIMEOUT = 30  # seconds to wait for the company list
-PROXY_TIMEOUT = 130  # seconds to wait for a QuickBooks answer: the proxy waits up to 120 s on Intuit (slow reports)
+PROXY_TIMEOUT = 190  # seconds to wait for a QuickBooks answer: SyncFreedom allows a proxied call 180 s (slow reports)
 USER_AGENT = "syncfreedom-python/{0}".format(__version__)
 CONFIG_SECTION = "SYNCFREEDOM_CREDENTIALS"
 PROXY_PATH = "/qbo/v3"
@@ -57,12 +58,14 @@ DEFAULT_RETRIES = 3  # extra tries for reads when SyncFreedom or Intuit is brief
 RETRY_STATUSES = (502, 503, 504)
 MAX_RETRY_WAIT = 120  # seconds
 ERROR_HEADER = "X-SyncFreedom-Error"  # marks SyncFreedom's own refusals, as opposed to Intuit's answers
-PERMISSIONS = ("read", "create", "update", "delete")
 _sleep = time.sleep
 
 # SyncFreedom's refusals carry {"error": <code>, "message": ...}. 402 and 403 each have several meanings, so the code
 # decides the exception; the status is the fallback for codes this version does not know.
 _ERROR_CODES = {
+    "bad_request": BadRequestError,
+    "method_not_allowed": BadRequestError,
+    "unsupported_media_type": BadRequestError,
     "unauthorized": AuthenticationError,
     "subscription_inactive": SubscriptionInactiveError,
     "insufficient_credits": InsufficientCreditsError,
@@ -74,16 +77,23 @@ _ERROR_CODES = {
     "too_large": RequestTooLargeError,
     "rate_limited": RateLimitedError,
     "intuit_unavailable": IntuitUnavailableError,
+    "busy": ServerBusyError,
+    "server_error": SyncFreedomError,  # SyncFreedom's own fault; a write may have been saved, so never retried
 }
 _ERRORS = {
+    400: BadRequestError,
     401: AuthenticationError,
     402: SubscriptionInactiveError,
     403: PermissionDeniedError,
     404: CompanyNotFoundError,
+    405: BadRequestError,
     409: NeedsReauthorizationError,
     413: RequestTooLargeError,
+    415: BadRequestError,
     429: RateLimitedError,
+    502: IntuitUnavailableError,
     503: IntuitUnavailableError,
+    504: IntuitUnavailableError,
 }
 
 _NO_TOKENS = ("SyncFreedom no longer hands out QuickBooks tokens (syncfreedom 2.0): it adds Intuit's token on its own "
@@ -92,8 +102,8 @@ _NO_TOKENS = ("SyncFreedom no longer hands out QuickBooks tokens (syncfreedom 2.
 _REMOVED_NAMES = {
     "SyncFreedomAuthClient": _NO_TOKENS,
     "SyncFreedomOAuth2Session": _NO_TOKENS,
-    "Environments": "Environments was removed in syncfreedom 2.0: SyncFreedom chooses production or sandbox by the "
-                    "company. See the connection's .sandbox.",
+    "Environments": "Environments was removed in syncfreedom 2.0: SyncFreedom chooses production or sandbox on its "
+                    "server. See the connection's .sandbox.",
 }
 
 
@@ -146,13 +156,11 @@ def _setting(credentials, key):
     return value or None
 
 
-def _decimal(value):
-    if value is None:
+def _mills(value):
+    """credit_balance_mills as an int (thousandths of a dollar), or None. The display string is never parsed."""
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    try:
-        return Decimal(str(value))
-    except InvalidOperation:
-        return None
+    return value
 
 
 SAVE_AS_UTF8 = "its text encoding could not be read; save it as UTF-8"
@@ -279,18 +287,13 @@ def _password_sign_in_ended(source, base_url):
         "instead of username and password.".format(where, base_url, API_KEYS_PATH))
 
 
-def _missing_permission(body, message):
-    """Which permission a 403 insufficient_scope says is missing: SyncFreedom's `permission` field when present,
-    else the permission named in the message."""
-    for field in ("permission", "missing_permission"):
-        value = body.get(field)
-        if isinstance(value, str) and value.strip().lower().replace("qbo:", "") in PERMISSIONS:
-            return value.strip().lower().replace("qbo:", "")
-    text = str(message or "").lower()
-    match = re.search(r"qbo:(read|create|update|delete)\b", text) or \
-        re.search(r"\b(read|create|update|delete)\b[\"'`]?\s+permission", text) or \
-        re.search(r"permission[\"'`]?\s*[:(]?\s*[\"'`]?(read|create|update|delete)\b", text)
-    return match.group(1) if match else None
+def _missing_permissions(body):
+    """The permissions a 403 insufficient_scope lists as missing, e.g. ["qbo:create"], from its missing_permissions
+    field (the message is for people and is not parsed)."""
+    value = body.get("missing_permissions")
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
 
 
 _API_REMOVED = {
@@ -343,7 +346,8 @@ class SyncFreedomAPI(object):
 
     Reads (GET requests and queries) that fail because SyncFreedom or Intuit is briefly unavailable are tried again up
     to `retries` times, waiting as long as the server's Retry-After asks. Writes and batches are never retried, because
-    they could run twice; pass request_id= to python-quickbooks for writes you retry yourself.
+    they could run twice; pass request_id= to python-quickbooks for writes you retry yourself. An attachment upload is
+    retried only when SyncFreedom answers `busy`, which it does before anything reaches QuickBooks.
     """
 
     def __init__(self, credentials=None, api_key=None, base_url=None, timeout=None, session=None,
@@ -381,9 +385,10 @@ class SyncFreedomAPI(object):
         return self.base_url + PROXY_PATH
 
     def _send(self, method, url, headers, *, params=None, data=None, timeout, retry, retry_intuit_429=False,
-              allow_redirects=True):
+              retry_busy=False, allow_redirects=True):
         """One request, tried again (when `retry`) on 502, 503 and 504, a dropped connection or a timeout, and on
-        Intuit's 429 when `retry_intuit_429`."""
+        Intuit's 429 when `retry_intuit_429`. With `retry_busy` alone, only SyncFreedom's `busy` refusal is tried
+        again: it is given before anything reaches QuickBooks."""
         attempt = 0
         while True:
             try:
@@ -400,9 +405,10 @@ class SyncFreedomAPI(object):
             if response.is_redirect:
                 # Never followed: the key and a POST body must not go wherever a redirect points.
                 raise self._redirect_error(response)
-            retryable = response.status_code in RETRY_STATUSES or (
-                retry_intuit_429 and response.status_code == 429 and not self.is_refusal(response))
-            if retry and retryable and attempt < self.retries:
+            retryable = retry and (response.status_code in RETRY_STATUSES or (
+                retry_intuit_429 and response.status_code == 429 and not self.is_refusal(response)))
+            retryable = retryable or (retry_busy and self._refusal_code(response) == "busy")
+            if retryable and attempt < self.retries:
                 _sleep(self._wait(attempt, _retry_after(response.headers.get("Retry-After"))))
                 attempt += 1
                 continue
@@ -436,21 +442,34 @@ class SyncFreedomAPI(object):
         return response.headers.get(ERROR_HEADER, "").strip() == "1"
 
     @staticmethod
-    def error_for(response):
-        """The SyncFreedomError for a refusal, chosen by SyncFreedom's error code, else by the HTTP status."""
+    def _body(response):
+        """A refusal's JSON object, or {}."""
         try:
             body = response.json()
         except ValueError:
             body = None
-        if not isinstance(body, dict):
-            body = {}
+        return body if isinstance(body, dict) else {}
+
+    @classmethod
+    def _refusal_code(cls, response):
+        """SyncFreedom's error code when the response is one of its refusals, else None."""
+        if not cls.is_refusal(response):
+            return None
+        code = cls._body(response).get("error")
+        return code if isinstance(code, str) else None
+
+    @classmethod
+    def error_for(cls, response):
+        """The SyncFreedomError for a refusal, chosen by SyncFreedom's error code (402 and 403 each have several
+        meanings), else by the HTTP status."""
+        body = cls._body(response)
         code = body.get("error") if isinstance(body.get("error"), str) else None
         detail = body.get("message") or body.get("detail") or (response.text or "")[:500] or response.reason or ""
         error_class = _ERROR_CODES.get(code) or _ERRORS.get(response.status_code, SyncFreedomError)
         retry_after = _retry_after(response.headers.get("Retry-After"))
         if error_class is PermissionDeniedError:
             return PermissionDeniedError(detail, response.status_code, retry_after, code,
-                                         missing_permission=_missing_permission(body, detail))
+                                         missing_permissions=_missing_permissions(body))
         return error_class(detail, response.status_code, retry_after, code)
 
     def _headers(self, extra=None):
@@ -470,10 +489,15 @@ class SyncFreedomAPI(object):
             raise SyncFreedomError("SyncFreedom sent a response that is not JSON.", response.status_code) from None
 
     def company_list(self):
-        """GET /api/v1/qbo/companies/: (connection records, the account's credit balance in dollars or None)."""
+        """GET /api/v1/qbo/companies/: (connection records, the account's credit balance in mills or None)."""
         body = self._get_json(self.base_url + "/api/v1/qbo/companies/")
-        records = [_record_from_company(company) for company in body.get("companies") or []]
-        return records, _decimal(body.get("credit_balance"))
+        if not isinstance(body, dict):
+            raise SyncFreedomError("SyncFreedom sent a company list that is not a JSON object.", 200)
+        companies = body.get("companies") or []
+        if not isinstance(companies, list) or not all(isinstance(c, dict) and "realm_id" in c for c in companies):
+            raise SyncFreedomError("SyncFreedom sent a company list in an unexpected shape.", 200)
+        records = [_record_from_company(company) for company in companies]
+        return records, _mills(body.get("credit_balance_mills"))
 
     def list_companies(self):
         """Every company connected under this account, as connection records."""
@@ -499,6 +523,12 @@ class SyncFreedomAPI(object):
         method = method.upper()
         return method == "GET" or (method == "POST" and path.rstrip("/").lower().endswith("/query"))
 
+    @staticmethod
+    def is_upload(method, path):
+        """An attachment upload (POST upload). It is retried only when SyncFreedom refused it as `busy`, which happens
+        before it reaches QuickBooks."""
+        return method.upper() == "POST" and path.rstrip("/").lower().endswith("/upload")
+
     def proxy_request(self, method, url, headers=None, params=None, data=None):
         """Send one QuickBooks request through SyncFreedom's proxy and return Intuit's response unchanged.
 
@@ -507,7 +537,8 @@ class SyncFreedomAPI(object):
         url, path = self._check_proxy_url(url)
         response = self._send(method, url, self._headers(headers), params=params, data=data,
                               timeout=self._timeout(PROXY_TIMEOUT), retry=self.is_read(method, path),
-                              retry_intuit_429=True, allow_redirects=False)
+                              retry_intuit_429=True, retry_busy=self.is_read(method, path) or self.is_upload(method, path),
+                              allow_redirects=False)
         if self.is_refusal(response):
             raise self.error_for(response)
         return response
@@ -523,6 +554,7 @@ def _record_from_company(company):
         "reads_this_month": company.get("reads_this_month"),
         "included_left": company.get("included_left"),
         "paid_reads_this_month": company.get("paid_reads_this_month"),
+        "monthly_budget_cents": company.get("monthly_budget_cents"),
     }
 
 
@@ -531,7 +563,7 @@ _CONNECTION_REMOVED = dict.fromkeys(
      "x_refresh_token_expires_in_seconds", "last_refresh_dt", "renew", "needs_renewal", "can_renew"), _NO_TOKENS)
 _CONNECTION_REMOVED.update(dict.fromkeys(
     ("base_url", "minorversion"),
-    "removed in syncfreedom 2.0: SyncFreedom chooses the environment by the company (see .sandbox) and the minor "
+    "removed in syncfreedom 2.0: SyncFreedom chooses the environment on its server (see .sandbox) and the minor "
     "version unless you pass minorversion= to SyncFreedomQuickBooks."))
 
 
@@ -541,11 +573,13 @@ class SyncFreedomQBOConnection(object):
     SyncFreedomQBOConnection("4620816365170156840")                    # API key found on its own
     SyncFreedomQBOConnection("4620816365170156840", api_key="sf_live_...")
 
-    Attributes: realm_id (also company_id), qbo_company_name, status ("connected" or "needs_reauth"), sandbox, and this
-    month's usage: reads_this_month, included_left (included reads left) and paid_reads_this_month.
+    Attributes: realm_id (also company_id), qbo_company_name, status ("connected" or "needs_reauth"), sandbox, this
+    calendar month's usage: reads_this_month, included_left (included reads left) and paid_reads_this_month (reads paid
+    from credits), and monthly_budget_cents (the company's monthly budget in cents, or None).
     """
 
-    _FIELDS = ("qbo_company_name", "status", "sandbox", "reads_this_month", "included_left", "paid_reads_this_month")
+    _FIELDS = ("qbo_company_name", "status", "sandbox", "reads_this_month", "included_left", "paid_reads_this_month",
+               "monthly_budget_cents")
 
     def __init__(self, company_id, credentials=None, qbo_connection_dict=None, *, api_key=None, base_url=None,
                  timeout=None, retries=DEFAULT_RETRIES, api=None):
@@ -588,7 +622,9 @@ class SyncFreedomQBOConnections(object):
     SyncFreedomQBOConnections()                        # API key found on its own
     SyncFreedomQBOConnections(api_key="sf_live_...")
 
-    `credit_balance` is the account's prepaid credit in dollars, as a Decimal.
+    `credit_balance` is the account's prepaid credit in dollars, as a Decimal (it can be slightly below zero), and
+    `credit_balance_mills` the same amount as an int in thousandths of a dollar. Both are None if SyncFreedom did not
+    send it.
     """
 
     def __init__(self, credentials=None, *, api_key=None, base_url=None, timeout=None, retries=DEFAULT_RETRIES,
@@ -596,7 +632,8 @@ class SyncFreedomQBOConnections(object):
         self.credentials = credentials
         self._api = api or SyncFreedomAPI(credentials, api_key=api_key, base_url=base_url, timeout=timeout,
                                           retries=retries)
-        records, self.credit_balance = self._api.company_list()
+        records, self.credit_balance_mills = self._api.company_list()
+        self.credit_balance = None if self.credit_balance_mills is None else Decimal(self.credit_balance_mills) / 1000
         self.qbo_connections = [SyncFreedomQBOConnection._from_record(record, self._api) for record in records]
 
     def __iter__(self):
@@ -676,8 +713,8 @@ class SyncFreedomQuickBooks(QuickBooks):
     def __new__(cls, company_id=None, credentials=None, sandbox=None, *, company_name=None, api_key=None,
                 base_url=None, timeout=None, retries=None, api=None, connection=None, **kwargs):
         if sandbox is not None:
-            raise TypeError("sandbox= was removed in syncfreedom 2.0: SyncFreedom chooses production or sandbox by "
-                            "the company. Remove the argument.")
+            raise TypeError("sandbox= was removed in syncfreedom 2.0: SyncFreedom chooses production or sandbox on "
+                            "its server. Remove the argument.")
         for name in ("auth_client", "refresh_token"):
             if name in kwargs:
                 raise TypeError("{0}= was removed in syncfreedom 2.0. {1}".format(name, _NO_TOKENS))

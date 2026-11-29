@@ -10,6 +10,7 @@ from syncfreedom import (
     SyncFreedomAPI,
     SyncFreedomQBOConnection,
     SyncFreedomQBOConnections,
+    SyncFreedomError,
     SyncFreedomQuickBooks,
 )
 
@@ -20,29 +21,57 @@ from .support import COMPANIES, CUSTOMERS, KEY, OTHER_REALM, REALM, SyncFreedomT
 class CompanyListTests(SyncFreedomTestCase):
     def test_list_with_usage(self):
         self.net.add(COMPANIES, company_list(company(), company(OTHER_REALM, "Beta Bakery", "needs_reauth", True, 0,
-                                                                400, 0), credit_balance="23.49"))
+                                                                400, 0, None)))
         connections = SyncFreedomQBOConnections(api_key=KEY)
 
         self.assertEqual(self.net.calls[0].headers["Authorization"], "Bearer " + KEY)
         self.assertEqual(len(connections), 2)
-        self.assertEqual(connections.credit_balance, Decimal("23.49"))
+        self.assertEqual(connections.credit_balance, Decimal("23.486"))
+        self.assertEqual(connections.credit_balance_mills, 23486)
         self.assertEqual(connections.company_name_list, ["Acme Hardware", "Beta Bakery"])
         acme = connections.get_from_realm_id(REALM)
         self.assertEqual((acme.realm_id, acme.company_id, acme.qbo_company_name, acme.status, acme.sandbox),
                          (REALM, REALM, "Acme Hardware", "connected", False))
-        self.assertEqual((acme.reads_this_month, acme.included_left, acme.paid_reads_this_month), (312, 88, 0))
+        self.assertEqual((acme.reads_this_month, acme.included_left, acme.paid_reads_this_month,
+                          acme.monthly_budget_cents), (312, 88, 0, 1000))
         beta = connections.get_from_company_name(" beta bakery ")
-        self.assertEqual((beta.status, beta.sandbox), ("needs_reauth", True))
+        self.assertEqual((beta.status, beta.sandbox, beta.monthly_budget_cents), ("needs_reauth", True, None))
         self.assertEqual(connections.get_by_company_name("Acme Hardware"), acme)
 
+    def test_the_balance_comes_from_the_mills_never_the_display_string(self):
+        cases = [(-14, "-$0.014", Decimal("-0.014")), (0, "$0", Decimal("0")), (12500, "$12.50", Decimal("12.5")),
+                 (1, "$0.001", Decimal("0.001"))]
+        for mills, display, dollars in cases:
+            with self.subTest(mills=mills):
+                self.net.reset()
+                self.net.add(COMPANIES, company_list(company(), credit_balance=display, credit_balance_mills=mills))
+                connections = SyncFreedomQBOConnections(api_key=KEY)
+                self.assertEqual((connections.credit_balance, connections.credit_balance_mills), (dollars, mills))
+                self.assertIsInstance(connections.credit_balance, Decimal)
+
+        self.net.reset()
+        self.net.add(COMPANIES, company_list(company(), credit_balance="$99.000", credit_balance_mills=5))
+        self.assertEqual(SyncFreedomQBOConnections(api_key=KEY).credit_balance, Decimal("0.005"))
+
     def test_missing_credit_balance_and_companies(self):
-        for body in ({"credit_balance": None, "companies": []}, {"companies": None}, {}):
+        for body in ({"credit_balance": "$1.00", "credit_balance_mills": None, "companies": []},
+                     {"credit_balance_mills": "1000", "companies": None}, {"credit_balance_mills": True}, {}):
             with self.subTest(body=body):
                 self.net.reset()
                 self.net.add(COMPANIES, response(body=body))
                 connections = SyncFreedomQBOConnections(api_key=KEY)
                 self.assertIsNone(connections.credit_balance)
+                self.assertIsNone(connections.credit_balance_mills)
                 self.assertEqual(len(connections), 0)
+
+    def test_a_company_list_in_another_shape_is_a_syncfreedom_error(self):
+        for body in ({"companies": {"error": "x"}}, {"companies": "Acme"}, {"companies": [{"name": "Acme"}]},
+                     {"companies": [7]}, ["not", "an", "object"]):
+            with self.subTest(body=body):
+                self.net.reset()
+                self.net.add(COMPANIES, response(body=body))
+                with self.assertRaisesRegex(SyncFreedomError, "company list"):
+                    SyncFreedomQBOConnections(api_key=KEY)
 
     def test_credentials_attribute_is_kept_from_1x(self):
         self.net.add(COMPANIES, company_list(company()))
